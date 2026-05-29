@@ -40,7 +40,7 @@ if args.parameter:
     params=ot.parObject(args.parameter)
 
     analysis=ot.analysisObject(data,params)  #It folds when it does that
-    analysis.plot_folded()
+    analysis.plot_folded(save="pre_fit.png")
 
     ecc_flag=input("Do you want to include eccentricity (y/n)? ")
     if ecc_flag=="n":
@@ -79,7 +79,7 @@ if args.parameter:
         print("")
 
         analysis.refold()
-        analysis.plot_folded()
+        analysis.plot_folded(save="post_folded.png")
 
 
         fit=input("Are you ready to fit (y/n)?")
@@ -94,7 +94,7 @@ if args.parameter:
         analysis.fit_eccentric()
 
     analysis.refold()
-    analysis.plot_publication()
+    analysis.plot_publication(save="fitted_orbit.png")
     
     new_file=input("Give a file name to save the solution: ")
     params.write(new_file)

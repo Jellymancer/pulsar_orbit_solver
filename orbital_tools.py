@@ -164,9 +164,8 @@ class dataObject:
         if not files:
             raise ValueError(f"No files found matching {path}")
 
-        # Load and concatenate
-        arrays = [np.loadtxt(f) for f in files]
-        self.data = np.concatenate(arrays).T
+        # Read .mod files
+        self._read_files(files)
 
         # Optional frequency transform
         if freq:
@@ -177,6 +176,33 @@ class dataObject:
         self.period = self.data[1]
         self.error = self.data[2]
 
+    def _read_files(self, files):
+        # read .mod file with extra column for the filename, ignore comments
+        # MJD Period Error val1 val2 filename
+        data = []
+        filenames = [] 
+        for file in files:
+            with open(file, "r") as f:
+                lines = f.readlines()
+                for line in lines:
+                    if line.strip() and not line.startswith("#"):
+                        parts = line.split()
+
+                        if len(parts) == 6:
+                            # normal .mod entry, set filename to Nan
+                            name = "NaN"
+                        elif len(parts) == 7:
+                            # .mod entry with filename
+                            name = parts[6].strip()
+                        else:
+                            raise ValueError(f"Unexpected line format in {file}: {line}")
+                        data.append([float(parts[0]), float(parts[1]), float(parts[2]), float(parts[3]), float(parts[4]), float(parts[5])])
+                        filenames.append(name)
+  
+        self.data = np.array(data).astype(float).T
+        self.names = np.array(filenames)
+        
+        
     def apply_frequency_transform(self):
         #Convert Hz to ms
         self.data[2] = 1000 * self.data[2] / (self.data[1] ** 2)
@@ -350,7 +376,7 @@ class analysisObject:
         """
         self.fold()
 
-    def plot_folded(self,show=True):
+    def plot_folded(self,show=True, save=False):
 
         par = self.par
         data = self.data
@@ -358,6 +384,8 @@ class analysisObject:
         times=np.arange(-par.pb/20,par.pb+par.pb/20,par.pb/500)
         modelps=predict_period(times,par.f0,par.pb,par.x,par.ecc,par.om,self.folded_t0)
         modelps=1000*modelps        
+
+        fig, ax = plt.subplots(figsize=(8,5))
 
         plt.ylabel(r"$P_\mathrm{SSB}$ (ms)",size=12)
         plt.xlabel("Time (MJD)",size=12)
@@ -374,7 +402,14 @@ class analysisObject:
         if show:
             plt.show()
 
-    def plot_publication(self,show=True):
+        if save:
+            plt.savefig(save,format="png",dpi=800)
+
+        plt.close(fig)
+
+    def plot_publication(self,show=True, save=False):
+
+        fig, ax = plt.subplots(figsize=(8,5))
 
         par = self.par
         data = self.data
@@ -384,7 +419,7 @@ class analysisObject:
         modelps=1000*modelps        
 
         plt.ylabel(r"$P_\mathrm{SSB}$ (ms)",size=14)
-        plt.xlabel("Time (MJD)",size=14)
+        plt.xlabel("Orbital phase",size=14)
         plt.plot(times/par.pb,modelps,"c-",label="model")
         plt.errorbar(self.folded_time/par.pb,data.period,yerr=data.error,fmt="bo",label="data",markersize=5)
         plt.xlim(-1/20,1+1/20)
@@ -395,6 +430,11 @@ class analysisObject:
 
         if show:
             plt.show()
+
+        if save:
+            plt.savefig(save,format="png",dpi=800)
+
+        plt.close(fig)
 
     def fit_circular(self,print_result=True,bounds=None):
 
