@@ -15,8 +15,12 @@ Author: Miquel Colom i Bernadich
 Date: 2026-03-17
 """
 
+import sys
+import warnings
+
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
 from scipy.optimize import newton
 from scipy.optimize import curve_fit
 from scipy.optimize import least_squares
@@ -436,53 +440,406 @@ class analysisObject:
 
         plt.close(fig)
 
-    def fit_circular(self,print_result=True,bounds=None):
-
+    def _orbit_fit_setup(self, eccentric):
+        """Return model metadata used by fit_orbit."""
         par = self.par
-        data = self.data
+        if eccentric:
+            return {
+                "model": predict_period,
+                "labels": ["f0", "pb", "x", "ecc", "om", "t0"],
+                "pretty": ["F0 (Hz)", "PB (d)", "A1/x (lt-s)", "ECC", "OM (deg)", "T0 (MJD)"],
+                "p0": np.array([par.f0, par.pb, par.x, par.ecc, par.om, par.t0], dtype=float),
+                "dof_pars": 6,
+            }
+        return {
+            "model": predict_period_circular,
+            "labels": ["f0", "pb", "x", "t0"],
+            "pretty": ["F0 (Hz)", "PB (d)", "A1/x (lt-s)", "TASC/T0 (MJD)"],
+            "p0": np.array([par.f0, par.pb, par.x, par.t0], dtype=float),
+            "dof_pars": 4,
+        }
 
-        if bounds:
-            (fit_par, cov) = curve_fit(predict_period_circular, data.time, data.period/1000, p0=[par.f0,par.pb,par.x,par.t0], sigma=data.error/1000, absolute_sigma=True,bounds=bounds)
-        else:
-            (fit_par, cov) = curve_fit(predict_period_circular, data.time, data.period/1000, p0=[par.f0,par.pb,par.x,par.t0], sigma=data.error/1000, absolute_sigma=True)
-        (par.f0,par.pb,par.x,par.ecc,par.om,par.t0) = (fit_par[0],fit_par[1],abs(fit_par[2]),0,0,fit_par[3])
-        (par.df0,par.dpb,par.dx,par.decc,par.dom,par.dt0) = (np.sqrt(cov[0,0]),np.sqrt(cov[1,1]),np.sqrt(cov[2,2]),0,0,np.sqrt(cov[3,3]))
-        chi2=np.sum(((data.period-1000*predict_period_circular(data.time,par.f0,par.pb,par.x,par.t0))/data.error)**2)
-        self.chi2r=chi2/(np.size(data.time)-4)
+    def _clean_covariance_errors(self, cov, npar):
+        """Return sqrt(diag(cov)); invalid entries are reported as nan."""
+        if cov is None or np.shape(cov) != (npar, npar):
+            return np.full(npar, np.nan)
+        diag = np.diag(cov)
+        with np.errstate(invalid="ignore"):
+            return np.sqrt(np.where(diag >= 0, diag, np.nan))
+
+    def _chi2_for_orbit_pars(self, pars, model):
+        """Weighted chi-square for period data. Model period is in seconds."""
+        data = self.data
+        try:
+            pred_ms = 1000.0 * model(data.time, *pars)
+            resid = (data.period - pred_ms) / data.error
+            chi2 = np.sum(resid**2)
+            if not np.isfinite(chi2):
+                return np.nan
+            return chi2
+        except Exception:
+            return np.nan
+
+    def _make_scan_ranges(self, fit_par, errors, labels, bounds=None,
+                          scan_fraction=0.05, sigma_span=5.0, scan_points=1001):
+        """
+        Build local parameter ranges around the optimum.
+
+        The scan half-width uses the larger of:
+        - sigma_span * formal 1-sigma error, when covariance is finite
+        - scan_fraction * abs(best value), as a fallback
+        """
+        ranges = {}
+        for i, (label, value) in enumerate(zip(labels, fit_par)):
+            err = errors[i] if i < len(errors) else np.nan
+            if np.isfinite(err) and err > 0:
+                width = sigma_span * err
+            else:
+                width = scan_fraction * max(abs(value), 1.0)
+
+            # Angles and bounded parameters need sensible fallback widths.
+            if label == "om" and (not np.isfinite(err) or err <= 0):
+                width = max(width, 30.0)
+            if label == "ecc" and (not np.isfinite(err) or err <= 0):
+                width = max(width, 0.05)
+
+            lo = value - width
+            hi = value + width
+
+            if bounds is not None:
+                lower, upper = np.asarray(bounds[0], dtype=float), np.asarray(bounds[1], dtype=float)
+                lo = max(lo, lower[i])
+                hi = min(hi, upper[i])
+
+            # normalize bounds for specific parameters
+            if label == "ecc":
+                lo = max(lo, 0.0)
+                hi = min(hi, 0.999999)
+            elif label == "x":
+                lo = max(lo, 0.0)
+            elif label == "pb":
+                lo = max(lo, np.finfo(float).eps)
+
+            if not np.isfinite(lo) or not np.isfinite(hi) or lo == hi:
+                lo = value - scan_fraction * max(abs(value), 1.0)
+                hi = value + scan_fraction * max(abs(value), 1.0)
+
+            ranges[label] = np.linspace(lo, hi, int(scan_points))
+        return ranges
+
+    def plot_orbit_parameter_space(self, fit_par, errors, labels, pretty, model,
+                                   bounds=None, output_prefix="orbit_fit",
+                                   scan_fraction=0.05, sigma_span=15.0,
+                                   scan_points=1001, pair_grid_points=45,
+                                   show=False):
+        """
+        Plot local chi-square slices around the best-fit orbit.
+
+        Produces:
+        - <output_prefix>_chi2_profiles.png: 1-D Δχ² profiles, varying one parameter
+          at a time while keeping the others fixed at the optimum.
+        - <output_prefix>_chi2_pairs.png: pairwise 2-D Δχ² contour map, varying two
+          parameters at a time while keeping the others fixed at the optimum.
+
+        Returns a dictionary with scan ranges and filenames.
+        """
+        fit_par = np.asarray(fit_par, dtype=float)
+        errors = np.asarray(errors, dtype=float)
+        chi2_best = self._chi2_for_orbit_pars(fit_par, model)
+        ranges = self._make_scan_ranges(
+            fit_par, errors, labels, bounds=bounds, scan_fraction=scan_fraction,
+            sigma_span=sigma_span, scan_points=scan_points
+        )
+
+        # 1-D profiles.
+        npar = len(labels)
+        ncols = min(3, npar)
+        nrows = int(np.ceil(npar / ncols))
+        fig, axes = plt.subplots(nrows, ncols, figsize=(4.6 * ncols, 3.4 * nrows), squeeze=False)
+        profiles = {}
+
+        for i, (label, pretty_label) in enumerate(zip(labels, pretty)):
+            ax = axes.flat[i]
+            xs = ranges[label]
+            ys = []
+            trial = fit_par.copy()
+            for xval in xs:
+                trial[i] = xval
+                ys.append(-0.5 * (self._chi2_for_orbit_pars(trial, model) - chi2_best))
+
+            ys = np.array(ys, dtype=float)
+            profiles[label] = (xs, ys)
+            ax.plot(xs, ys)
+            ax.axvline(fit_par[i], linestyle="--")
+            ax.axhline(1.0, linestyle=":")
+            # ax.axhline(4.0, linestyle=":")
+            ax.set_xlabel(pretty_label)
+            ax.set_ylabel(r"$\log(L/L_\mathrm{max})$")
+            ax.grid(True, alpha=0.3)
+
+        for j in range(npar, len(axes.flat)):
+            axes.flat[j].axis("off")
+
+        profile_file = f"{output_prefix}_logL_profiles.png"
+        fig.suptitle("Orbit-fit parameter profiles", y=1.02)
+        fig.tight_layout()
+        fig.savefig(profile_file, dpi=250, bbox_inches="tight")
+        if show:
+            plt.show()
+        plt.close(fig)
+
         
-        if print_result==True:
-            print("- Pulsar frequency: {}+-{} Hz".format(par.f0,par.df0))
-            print("- Pulsar spin: {}+-{} ms".format(1000/par.f0,1000*par.df0/(par.f0**2)))
-            print("- Orbital period: {}+-{} days".format(par.pb,par.dpb))
-            print("- Projected axis: {}+-{} ls".format(abs(par.x),par.dx))
-            print("- Time of ascending node: {}+-{} (MJD)".format(par.t0,par.dt0))
-            print("- CHI2R: {}".format(self.chi2r))
-            print("")
+        # Pyramid / corner-style parameter-space plot.
+        pair_file = None
+        pair_grids = {}
 
-    def fit_eccentric(self,print_result=True,bounds=None):
+        if npar:
+            fig, axes = plt.subplots(
+                npar, npar,
+                figsize=(3.3 * npar, 3.0 * npar),
+                squeeze=False
+            )
 
+            last_im = None
+
+            for row in range(npar):
+                for col in range(npar):
+                    ax = axes[row, col]
+
+                    # Hide upper triangle.
+                    if col > row:
+                        ax.axis("off")
+                        continue
+
+                    # Diagonal: 1-D profile for this parameter.
+                    if row == col:
+                        label = labels[col]
+                        xs, ys = profiles[label]
+
+                        ax.plot(xs, ys)
+                        ax.axvline(fit_par[col], linestyle="--")
+                        ax.axhline(1.0, linestyle=":")
+                        ax.axhline(4.0, linestyle=":")
+                        ax.grid(True, alpha=0.3)
+
+                    # Lower triangle: 2-D pairwise Δχ² map.
+                    else:
+                        i = col   # x parameter
+                        j = row   # y parameter
+
+                        xi = np.linspace(
+                            ranges[labels[i]][0],
+                            ranges[labels[i]][-1],
+                            int(pair_grid_points)
+                        )
+                        yj = np.linspace(
+                            ranges[labels[j]][0],
+                            ranges[labels[j]][-1],
+                            int(pair_grid_points)
+                        )
+
+                        z = np.empty((len(yj), len(xi)), dtype=float)
+                        trial = fit_par.copy()
+
+                        for iy, yval in enumerate(yj):
+                            trial[j] = yval
+                            for ix, xval in enumerate(xi):
+                                trial[i] = xval
+                                z[iy, ix] = self._chi2_for_orbit_pars(trial, model) - chi2_best
+                        pair_grids[(labels[i], labels[j])] = (xi, yj, z)
+                        z_plot = np.ma.masked_invalid(z)
+                        # Convert to Likelihood space
+                        z_L = -0.5 * (z_plot)
+
+                        finite = z_L[np.isfinite(z_L)]
+
+                        vmax = 0.0
+                        vmin = np.nanpercentile(finite, 5)
+
+                        last_im = ax.imshow(
+                            z_L,
+                            origin="lower",
+                            aspect="auto",
+                            extent=[xi[0], xi[-1], yj[0], yj[-1]],
+                            vmin=vmin, vmax=vmax,
+                        )
+
+                        if finite.size:
+                            levels = [-2.0, -0.5]  # 1-sigma and 2-sigma contours
+                            valid_levels = [
+                                lev for lev in levels
+                                if np.nanmin(finite) <= lev <= np.nanmax(finite)
+                            ]
+                            if valid_levels:
+                                ax.contour(
+                                    xi, yj, z_L,
+                                    levels=valid_levels,
+                                    colors="k",
+                                    linewidths=0.7,
+                                )
+
+
+
+                        ax.plot(fit_par[i], fit_par[j], marker="x", markersize=7)
+                        ax.grid(False)
+
+                    # Labels only on outer edges.
+                    if row == npar - 1:
+                        ax.set_xlabel(pretty[col])
+                    else:
+                        ax.set_xticklabels([])
+
+                    if col == 0:
+                        ax.set_ylabel(pretty[row])
+                    else:
+                        ax.set_yticklabels([])
+
+            if last_im is not None:
+                cbar = fig.colorbar(
+                    last_im,
+                    ax=axes,
+                    fraction=0.025,
+                    pad=-0.08
+                )
+                cbar.set_label(r"$\log(L/L_\mathrm{max})$")
+
+            pair_file = f"{output_prefix}_logL_pyramid.png"
+            fig.suptitle("Orbit-fit local parameter space", y=0.995)
+            fig.savefig(pair_file, dpi=250, bbox_inches="tight")
+
+            if show:
+                plt.show()
+
+            plt.close(fig)
+
+        self.parameter_space = {
+            "chi2_best": chi2_best,
+            "ranges": ranges,
+            "profiles": profiles,
+            "pair_grids": pair_grids,
+            "profile_file": profile_file,
+            "pair_file": pair_file,
+        }
+        return self.parameter_space
+
+    def fit_orbit(self, eccentric=False, print_result=True, bounds=None,
+                  plot_parameter_space=True, output_prefix=None,
+                  scan_fraction=0.05, sigma_span=5.0, scan_points=1001,
+                  pair_grid_points=45, show_parameter_space=False):
+        """
+        Fit either a circular or eccentric orbit, then optionally explore the local
+        parameter space around the optimum.
+
+        Parameters
+        ----------
+        eccentric : bool
+            False fits [f0, pb, x, t0]. True fits [f0, pb, x, ecc, om, t0].
+        bounds : 2-tuple or None
+            Bounds passed directly to scipy.optimize.curve_fit.
+        plot_parameter_space : bool
+            If True, write Δχ² profile and pairwise contour PNG files.
+        output_prefix : str or None
+            Prefix for generated PNG files. Defaults to 'circular_orbit' or
+            'eccentric_orbit'.
+        scan_fraction, sigma_span, scan_points, pair_grid_points
+            Controls the local scan width and resolution.
+
+        Returns
+        -------
+        dict
+            Best-fit values, covariance, reduced chi-square, and plot filenames.
+        """
         par = self.par
         data = self.data
+        setup = self._orbit_fit_setup(eccentric=eccentric)
+        model = setup["model"]
+        labels = setup["labels"]
+        pretty = setup["pretty"]
+        p0 = setup["p0"]
+        npar = setup["dof_pars"]
 
-        if bounds:
-            (fit_par, cov) = curve_fit(predict_period, data.time, data.period/1000, p0=[par.f0,par.pb,par.x,par.ecc,par.om,par.t0], sigma=data.error/1000, absolute_sigma=True,bounds=bounds)
+        fit_kwargs = dict(
+            sigma=data.error / 1000.0,
+            absolute_sigma=True,
+            maxfev=100000,
+        )
+        if bounds is not None:
+            fit_kwargs["bounds"] = bounds
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            fit_par, cov = curve_fit(model, data.time, data.period / 1000.0, p0=p0, **fit_kwargs)
+
+        if eccentric:
+            par.f0, par.pb, par.x, par.ecc, par.om, par.t0 = (
+                fit_par[0], fit_par[1], abs(fit_par[2]), abs(fit_par[3]), np.mod(fit_par[4], 360), fit_par[5]
+            )
+            fit_par = np.array([par.f0, par.pb, par.x, par.ecc, par.om, par.t0], dtype=float)
         else:
-            (fit_par, cov) = curve_fit(predict_period, data.time, data.period/1000, p0=[par.f0,par.pb,par.x,par.ecc,par.om,par.t0], sigma=data.error/1000, absolute_sigma=True)
-        (par.f0,par.pb,par.x,par.ecc,par.om,par.t0) = (fit_par[0],fit_par[1],abs(fit_par[2]),abs(fit_par[3]),np.mod(fit_par[4],360),fit_par[5])
-        (par.df0,par.dpb,par.dx,par.decc,par.dom,par.dt0) = (np.sqrt(cov[0,0]),np.sqrt(cov[1,1]),np.sqrt(cov[2,2]),np.sqrt(cov[3,3]),np.sqrt(cov[4,4]),np.sqrt(cov[5,5]))
-        chi2=np.sum(((data.period-1000*predict_period(data.time,par.f0,par.pb,par.x,par.ecc,par.om,par.t0))/data.error)**2)
-        self.chi2r=chi2/(np.size(data.time)-6)
+            par.f0, par.pb, par.x, par.ecc, par.om, par.t0 = (
+                fit_par[0], fit_par[1], abs(fit_par[2]), 0.0, 0.0, fit_par[3]
+            )
+            fit_par = np.array([par.f0, par.pb, par.x, par.t0], dtype=float)
 
-        if print_result==True:
-            print("- Pulsar frequency: {}+-{} Hz".format(par.f0,par.df0))
-            print("- Pulsar spin: {}+-{} ms".format(1000/par.f0,1000*par.df0/(par.f0**2)))
-            print("- Orbital period: {}+-{} days".format(par.pb,par.dpb))
-            print("- Projected axis: {}+-{} ls".format(abs(par.x),par.dx))
-            print("- Eccentricity: {}+-{}".format(abs(par.ecc),par.decc))
-            print("- Periastron angle: {}+-{} degrees".format(np.mod(par.om,360),par.dom))
-            print("- Time of periastron: {}+-{} (MJD)".format(par.t0,par.dt0))
+        errors = self._clean_covariance_errors(cov, npar)
+        if eccentric:
+            par.df0, par.dpb, par.dx, par.decc, par.dom, par.dt0 = errors
+        else:
+            par.df0, par.dpb, par.dx, par.decc, par.dom, par.dt0 = errors[0], errors[1], errors[2], 0.0, 0.0, errors[3]
+
+        chi2 = self._chi2_for_orbit_pars(fit_par, model)
+        dof = max(np.size(data.time) - npar, 1)
+        self.chi2r = chi2 / dof
+
+        if output_prefix is None:
+            output_prefix = "eccentric_orbit" if eccentric else "circular_orbit"
+
+        parameter_space = None
+        if plot_parameter_space:
+            parameter_space = self.plot_orbit_parameter_space(
+                fit_par, errors, labels, pretty, model, bounds=bounds,
+                output_prefix=output_prefix, scan_fraction=scan_fraction,
+                sigma_span=sigma_span, scan_points=scan_points,
+                pair_grid_points=pair_grid_points, show=show_parameter_space
+            )
+
+        if print_result:
+            print("- Pulsar frequency: {}+-{} Hz".format(par.f0, par.df0))
+            print("- Pulsar spin: {}+-{} ms".format(1000/par.f0, 1000*par.df0/(par.f0**2)))
+            print("- Orbital period: {}+-{} days".format(par.pb, par.dpb))
+            print("- Projected axis: {}+-{} ls".format(abs(par.x), par.dx))
+            if eccentric:
+                print("- Eccentricity: {}+-{}".format(abs(par.ecc), par.decc))
+                print("- Periastron angle: {}+-{} degrees".format(np.mod(par.om, 360), par.dom))
+                print("- Time of periastron: {}+-{} (MJD)".format(par.t0, par.dt0))
+            else:
+                print("- Time of ascending node: {}+-{} (MJD)".format(par.t0, par.dt0))
             print("- CHI2R: {}".format(self.chi2r))
+            if parameter_space:
+                print("- Parameter profiles plot: {}".format(parameter_space["profile_file"]))
+                if parameter_space["pair_file"]:
+                    print("- Parameter-pair plot: {}".format(parameter_space["pair_file"]))
             print("")
+
+        self.fit_result = {
+            "eccentric": eccentric,
+            "parameters": dict(zip(labels, fit_par)),
+            "errors": dict(zip(labels, errors)),
+            "covariance": cov,
+            "chi2": chi2,
+            "chi2r": self.chi2r,
+            "dof": dof,
+            "parameter_space": parameter_space,
+        }
+        return self.fit_result
+
+    def fit_circular(self, print_result=True, bounds=None, **kwargs):
+        """Backward-compatible circular wrapper around fit_orbit."""
+        return self.fit_orbit(eccentric=False, print_result=print_result, bounds=bounds, **kwargs)
+
+    def fit_eccentric(self, print_result=True, bounds=None, **kwargs):
+        """Backward-compatible eccentric wrapper around fit_orbit."""
+        return self.fit_orbit(eccentric=True, print_result=print_result, bounds=bounds, **kwargs)
 
 # ----------------------
 # ellipseObject: load and analyse ellipse data
